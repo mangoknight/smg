@@ -130,6 +130,18 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
         // Default: no-op for stateless policies
     }
 
+    /// Record completed assistant output into prefix trees so multi-turn
+    /// requests can match Decode-offloaded KV in shared L3 storage.
+    fn record_completed_output(
+        &self,
+        _model_id: &str,
+        _worker_url: &str,
+        _prompt_text: &str,
+        _generated_text: &str,
+        _cache_namespace: Option<&CacheNamespace>,
+    ) {
+    }
+
     /// Whether this policy acts on a request's end
     /// ([`Self::on_request_complete`]).
     ///

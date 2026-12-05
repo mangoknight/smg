@@ -1344,6 +1344,35 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
         self.selection.on_request_complete(worker_url);
     }
 
+    fn record_completed_output(
+        &self,
+        model_id: &str,
+        worker_url: &str,
+        prompt_text: &str,
+        generated_text: &str,
+        cache_namespace: Option<&CacheNamespace>,
+    ) {
+        if generated_text.is_empty() {
+            return;
+        }
+        let model_id = normalize_model_key(model_id);
+        let mut combined = String::with_capacity(prompt_text.len() + generated_text.len() + 1);
+        if !prompt_text.is_empty() {
+            combined.push_str(prompt_text);
+            combined.push(' ');
+        }
+        combined.push_str(generated_text);
+        let (keyed, _marker_len) = CacheNamespace::keyed_text(cache_namespace.copied(), &combined);
+        let text: &str = &keyed;
+        let tree = self.trees.string_tree_or_new(model_id);
+        if self.mesh_attached() && !text.is_empty() {
+            tree.insert_text_with_hash(text, worker_url, kv_index::hash_node_path(text));
+        } else {
+            tree.insert_text(text, worker_url);
+        }
+        Metrics::record_worker_cache_aware_policy_branch("pool_split_decode_output_recorded");
+    }
+
     /// Yes only while the policy books dispatches: its optimistic accounting
     /// stands (`selection_accounting_ttl_ms > 0`) or the picker of its
     /// selection policy acts on a request's end. Else `on_request_complete`
@@ -1495,7 +1524,12 @@ impl CacheAwarePolicy {
         // Abandon cache affinity fleet-wide only under backend KV pressure;
         // request-count pressure is applied per request to the selected
         // candidate inside each affinity path.
-        if self.is_kv_imbalanced(workers, &healthy_indices) {
+        // When heterogeneous pool split is active, evaluate KV imbalance inside
+        // the active candidate pool (`select_with_pool_split`) so long-pool
+        // pressure never bypasses isolation while degraded mode stays protected.
+        if Self::long_pool_split_config().is_none()
+            && self.is_kv_imbalanced(workers, &healthy_indices)
+        {
             return self.select_worker_fallback(workers, info, &healthy_indices, model_id);
         }
 
@@ -1891,11 +1925,32 @@ impl CacheAwarePolicy {
         held: &[(usize, f64)],
         info: &SelectWorkerInfo,
     ) -> Option<usize> {
+        self.select_expected_wait_on_holders_sized(workers, candidates, held, info, None)
+    }
+
+    /// Variant of [`Self::select_expected_wait_on_holders`] that also supports
+    /// untokenized HTTP text requests by falling back to `prompt_tokens_est`
+    /// when `info.tokens` is `None`.
+    fn select_expected_wait_on_holders_sized(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        candidates: &[usize],
+        held: &[(usize, f64)],
+        info: &SelectWorkerInfo,
+        prompt_tokens_est: Option<u64>,
+    ) -> Option<usize> {
         let credited = self.config.balance_uncached_credit && info.role != WorkerRole::Decode;
-        let Some(tokens) = info.tokens.filter(|_| credited) else {
+        let prompt = if credited {
+            info.tokens
+                .map(|t| t.len() as u64)
+                .or(prompt_tokens_est)
+                .filter(|&p| p > 0)
+        } else {
+            None
+        };
+        let Some(prompt) = prompt else {
             return self.select_expected_wait(workers, candidates, info);
         };
-        let prompt = tokens.len() as u64;
         let floor = u64::from(self.load_scorer.mean_prefill_tokens());
         let uncached = |idx: usize| {
             let held_tokens = held
@@ -3390,6 +3445,206 @@ impl CacheAwarePolicy {
         index.sweep(ttl, now, Metrics::set_cache_placement_entries)
     }
 
+    pub(crate) fn long_pool_split_config() -> Option<&'static LongPoolSplitConfig> {
+        LONG_POOL_SPLIT_CONFIG
+            .get_or_init(LongPoolSplitConfig::from_env)
+            .as_ref()
+    }
+
+    pub(crate) fn long_pool_split_candidates_with_config(
+        cfg: &LongPoolSplitConfig,
+        workers: &[Arc<dyn Worker>],
+        healthy_indices: &[usize],
+        metric_tokens: usize,
+    ) -> Option<(Vec<usize>, bool, bool)> {
+        let mut long_w = Vec::new();
+        let mut main_w = Vec::new();
+        for &idx in healthy_indices {
+            let label_match = cfg.label_matcher.as_ref().is_some_and(|(k, v)| {
+                workers[idx]
+                    .metadata()
+                    .spec
+                    .labels
+                    .get(k)
+                    .map(String::as_str)
+                    == Some(v.as_str())
+            });
+            let prefix_match = cfg
+                .url_prefix
+                .as_ref()
+                .is_some_and(|prefix| workers[idx].url().starts_with(prefix));
+            if label_match || prefix_match {
+                long_w.push(idx);
+            } else {
+                main_w.push(idx);
+            }
+        }
+        if long_w.is_empty() || main_w.is_empty() {
+            Metrics::record_worker_cache_aware_policy_branch("pool_split_degraded");
+            return None;
+        }
+        let shared_l3 = !cfg.mode_prompt;
+        if metric_tokens >= cfg.thr_tok {
+            let avail_long: Vec<usize> = long_w
+                .iter()
+                .copied()
+                .filter(|&i| workers[i].load() < cfg.long_overflow_cap)
+                .collect();
+            if !avail_long.is_empty() {
+                Metrics::record_worker_cache_aware_policy_branch("pool_split_long_heavy");
+                return Some((avail_long, true, shared_l3));
+            }
+            Metrics::record_worker_cache_aware_policy_branch("pool_split_main_spillover");
+            return Some((main_w, true, shared_l3));
+        }
+
+        if cfg.mode_prompt {
+            Metrics::record_worker_cache_aware_policy_branch("pool_split_main_normal");
+            return Some((main_w, false, false));
+        }
+        let main_min_load = main_w.iter().map(|&i| workers[i].load()).min().unwrap_or(0);
+        if main_min_load >= cfg.main_borrow_min {
+            let idle_long: Vec<usize> = long_w
+                .iter()
+                .copied()
+                .filter(|&i| workers[i].load() < cfg.long_normal_cap)
+                .collect();
+            if !idle_long.is_empty() {
+                Metrics::record_worker_cache_aware_policy_branch("pool_split_long_borrowed");
+                let mut combined = main_w;
+                combined.extend(idle_long);
+                return Some((combined, false, shared_l3));
+            }
+        }
+        Metrics::record_worker_cache_aware_policy_branch("pool_split_main_normal");
+        Some((main_w, false, shared_l3))
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn select_with_pool_split(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        healthy_indices: &[usize],
+        avg_load: f64,
+        matched_tenants: &[TenantId],
+        input_units: usize,
+        matched_units: usize,
+        prompt_tokens_est: usize,
+        matched_tokens_est: usize,
+        match_rate: f32,
+        unit: PrefixUnit,
+        split_override: Option<(Vec<usize>, bool, bool)>,
+        info: &SelectWorkerInfo,
+    ) -> Option<usize> {
+        let (eff_healthy, eff_avg, is_split, shared_l3): (&[usize], f64, bool, bool) =
+            match &split_override {
+                Some((cands, _, shared_l3)) => {
+                    let sum: usize = cands.iter().map(|&i| workers[i].load()).sum();
+                    (
+                        cands.as_slice(),
+                        sum as f64 / cands.len().max(1) as f64,
+                        true,
+                        *shared_l3,
+                    )
+                }
+                None => (healthy_indices, avg_load, false, false),
+            };
+        // Evaluate KV pressure inside the active candidate pool (both active
+        // sub-pools and degraded single-pool fallback when pool split is configured).
+        if (is_split || Self::long_pool_split_config().is_some())
+            && self.is_kv_imbalanced(workers, eff_healthy)
+        {
+            return self.select_expected_wait(workers, eff_healthy, info);
+        }
+        let request = self.tree_request(input_units, eff_avg);
+        if match_rate > self.config.cache_threshold {
+            let has_local_holder = eff_healthy.iter().any(|&idx| {
+                let url = workers[idx].url();
+                matched_tenants.iter().any(|tenant| tenant.as_ref() == url)
+            });
+            if is_split && shared_l3 && !has_local_holder && matched_tokens_est > 0 {
+                // Cross-pool shared L3 hit (e.g. PP8 wrote to shared L3 storage, PP4 reads it):
+                // credit every candidate in the target sub-pool with the L3 prefix.
+                let held: Vec<(usize, f64)> = eff_healthy
+                    .iter()
+                    .map(|&idx| (idx, matched_tokens_est as f64))
+                    .collect();
+                return self.select_expected_wait_on_holders_sized(
+                    workers,
+                    eff_healthy,
+                    &held,
+                    info,
+                    Some(prompt_tokens_est as u64),
+                );
+            }
+            if !has_local_holder || info.tokens.is_some() || !self.config.balance_uncached_credit {
+                self.select_matched_candidate(
+                    workers,
+                    eff_healthy,
+                    matched_tenants,
+                    matched_units,
+                    &request,
+                    unit,
+                    info,
+                )
+            } else {
+                // Local holder on untokenized HTTP text with balance_uncached_credit:
+                // check count-pressure spill via normal matched-candidate path when needed,
+                // or credit local holders directly with estimated prompt/matched tokens.
+                let holders: Vec<(usize, f64)> = eff_healthy
+                    .iter()
+                    .copied()
+                    .filter(|&idx| {
+                        let url = workers[idx].url();
+                        matched_tenants.iter().any(|tenant| tenant.as_ref() == url)
+                    })
+                    .map(|idx| (idx, matched_tokens_est as f64))
+                    .collect();
+                let best_holder = holders
+                    .iter()
+                    .map(|&(idx, _)| idx)
+                    .min_by_key(|&idx| workers[idx].load());
+                let over_gate = best_holder.is_some_and(|idx| {
+                    self.over_count_pressure_gate(
+                        workers[idx].load() as f64,
+                        eff_avg,
+                        matched_tokens_est as f64,
+                    )
+                });
+                if over_gate {
+                    self.select_matched_candidate(
+                        workers,
+                        eff_healthy,
+                        matched_tenants,
+                        matched_units,
+                        &request,
+                        unit,
+                        info,
+                    )
+                } else {
+                    let holder_indices: Vec<usize> = holders.iter().map(|&(idx, _)| idx).collect();
+                    self.select_expected_wait_on_holders_sized(
+                        workers,
+                        &holder_indices,
+                        &holders,
+                        info,
+                        Some(prompt_tokens_est as u64),
+                    )
+                }
+            }
+        } else {
+            self.resolve_selection(
+                workers,
+                eff_healthy,
+                &[],
+                &request,
+                unit,
+                eff_avg,
+                info,
+            )
+        }
+    }
+
     /// Select worker using token-based tree (requests routed by token ids)
     fn select_worker_with_tokens(
         &self,
@@ -3430,28 +3685,33 @@ impl CacheAwarePolicy {
             } else {
                 matched as f32 / input as f32
             };
-            let request = self.tree_request(tokens.len(), avg_load);
-            selected_idx = if match_rate > self.config.cache_threshold {
-                self.select_matched_candidate(
+            let split_override = Self::long_pool_split_config().and_then(|cfg| {
+                let metric_tokens = if cfg.mode_prompt {
+                    input
+                } else {
+                    input.saturating_sub(matched)
+                };
+                Self::long_pool_split_candidates_with_config(
+                    cfg,
                     workers,
                     healthy_indices,
-                    &result.matched_tenants,
-                    matched,
-                    &request,
-                    PrefixUnit::Tokens,
-                    info,
+                    metric_tokens,
                 )
-            } else {
-                self.resolve_selection(
-                    workers,
-                    healthy_indices,
-                    &[],
-                    &request,
-                    PrefixUnit::Tokens,
-                    avg_load,
-                    info,
-                )
-            };
+            });
+            selected_idx = self.select_with_pool_split(
+                workers,
+                healthy_indices,
+                avg_load,
+                &result.matched_tenants,
+                tokens.len(),
+                matched,
+                tokens.len(),
+                matched,
+                match_rate,
+                PrefixUnit::Tokens,
+                split_override,
+                info,
+            );
             selected_idx.map(|idx| workers[idx].url())
         });
 
@@ -3526,28 +3786,36 @@ impl CacheAwarePolicy {
             } else {
                 matched as f32 / input as f32
             };
-            let request = self.tree_request(input, avg_load);
-            selected_idx = if match_rate > self.config.cache_threshold {
-                self.select_matched_candidate(
+            let bpt = usize::try_from(TEXT_BYTES_PER_TOKEN).unwrap_or(4).max(1);
+            let prompt_tokens_est = input / bpt;
+            let matched_tokens_est = matched / bpt;
+            let split_override = Self::long_pool_split_config().and_then(|cfg| {
+                let metric_bytes = if cfg.mode_prompt {
+                    input
+                } else {
+                    input.saturating_sub(matched)
+                };
+                Self::long_pool_split_candidates_with_config(
+                    cfg,
                     workers,
                     healthy_indices,
-                    &result.matched_tenants,
-                    matched,
-                    &request,
-                    PrefixUnit::Bytes,
-                    info,
+                    metric_bytes / bpt,
                 )
-            } else {
-                self.resolve_selection(
-                    workers,
-                    healthy_indices,
-                    &[],
-                    &request,
-                    PrefixUnit::Bytes,
-                    avg_load,
-                    info,
-                )
-            };
+            });
+            selected_idx = self.select_with_pool_split(
+                workers,
+                healthy_indices,
+                avg_load,
+                &result.matched_tenants,
+                input,
+                matched,
+                prompt_tokens_est,
+                matched_tokens_est,
+                match_rate,
+                PrefixUnit::Bytes,
+                split_override,
+                info,
+            );
             selected_idx.map(|idx| workers[idx].url())
         });
 
@@ -3582,5 +3850,257 @@ impl Default for CacheAwarePolicy {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct LongPoolSplitConfig {
+    pub(crate) label_matcher: Option<(String, String)>,
+    pub(crate) url_prefix: Option<String>,
+    pub(crate) mode_prompt: bool,
+    pub(crate) thr_tok: usize,
+    pub(crate) long_normal_cap: usize,
+    pub(crate) long_overflow_cap: usize,
+    pub(crate) main_borrow_min: usize,
+}
+
+impl LongPoolSplitConfig {
+    fn from_env() -> Option<Self> {
+        let label_matcher = std::env::var("SMG_LONG_POOL_LABEL")
+            .ok()
+            .and_then(|spec| {
+                let (k, v) = spec.split_once('=')?;
+                if k.is_empty() || v.is_empty() {
+                    None
+                } else {
+                    Some((k.to_string(), v.to_string()))
+                }
+            });
+        let url_prefix = std::env::var("SMG_LONG_POOL_PREFIX")
+            .ok()
+            .filter(|s| !s.is_empty());
+        if label_matcher.is_none() && url_prefix.is_none() {
+            return None;
+        }
+        let mode_prompt = std::env::var("SMG_LONG_SPLIT_MODE")
+            .map(|v| v == "prompt")
+            .unwrap_or(false);
+        let thr_tok = std::env::var("SMG_LONG_THRESHOLD_TOKENS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(65536);
+        let long_normal_cap = std::env::var("SMG_LONG_NORMAL_MAX_INFLIGHT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1);
+        let long_overflow_cap = std::env::var("SMG_LONG_OVERFLOW_MAX_INFLIGHT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2);
+        let main_borrow_min = std::env::var("SMG_MAIN_BORROW_MIN_INFLIGHT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2);
+        Some(Self {
+            label_matcher,
+            url_prefix,
+            mode_prompt,
+            thr_tok,
+            long_normal_cap,
+            long_overflow_cap,
+            main_borrow_min,
+        })
+    }
+}
+
+static LONG_POOL_SPLIT_CONFIG: std::sync::OnceLock<Option<LongPoolSplitConfig>> =
+    std::sync::OnceLock::new();
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod pool_split_v3_tests {
+    use super::*;
+    use crate::policies::test_support::make_worker;
+    use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+    use openai_protocol::worker::WorkerStatus;
+    use std::collections::HashMap;
+
+    fn make_labeled_worker(url: &str, pp_size: &str) -> Arc<dyn Worker> {
+        let mut labels = HashMap::new();
+        labels.insert("pp_size".to_string(), pp_size.to_string());
+        Arc::new(BasicWorkerBuilder::new(url).labels(labels).build())
+    }
+
+    fn default_cfg() -> LongPoolSplitConfig {
+        LongPoolSplitConfig {
+            label_matcher: Some(("pp_size".to_string(), "8".to_string())),
+            url_prefix: None,
+            mode_prompt: false,
+            thr_tok: 65536,
+            long_normal_cap: 1,
+            long_overflow_cap: 2,
+            main_borrow_min: 2,
+        }
+    }
+
+    #[test]
+    fn test_pool_split_utf8_bytes_cjk_128k_and_ascii_64k() {
+        let cfg = default_cfg();
+        let bpt = usize::try_from(TEXT_BYTES_PER_TOKEN).unwrap_or(4);
+        let workers = vec![
+            make_labeled_worker("http://pp4-0:8000", "4"),
+            make_labeled_worker("http://pp8-0:8000", "8"),
+        ];
+        let healthy = [0usize, 1usize];
+
+        // 190,000 Chinese chars = 570,000 UTF-8 bytes -> 142,500 est tokens >= 65,536 -> PP8
+        let zh_128k = "中".repeat(190_000);
+        let est_zh = zh_128k.len() / bpt;
+        assert_eq!(est_zh, 142_500);
+        let (cands, is_heavy, shared_l3) =
+            CacheAwarePolicy::long_pool_split_candidates_with_config(&cfg, &workers, &healthy, est_zh)
+                .unwrap();
+        assert_eq!(cands, vec![1]);
+        assert!(is_heavy);
+        assert!(shared_l3);
+
+        // 12,000 Chinese chars = 36,000 UTF-8 bytes -> 9,000 est tokens < 65,536 -> PP4
+        let zh_8k = "中".repeat(12_000);
+        let est_short = zh_8k.len() / bpt;
+        assert_eq!(est_short, 9_000);
+        let (cands, is_heavy, _) =
+            CacheAwarePolicy::long_pool_split_candidates_with_config(&cfg, &workers, &healthy, est_short)
+                .unwrap();
+        assert_eq!(cands, vec![0]);
+        assert!(!is_heavy);
+
+        // 262,144 ASCII bytes = exactly 65,536 tokens -> PP8
+        let en_64k = "a".repeat(262_144);
+        assert_eq!(en_64k.len() / bpt, 65536);
+    }
+
+    #[test]
+    fn test_pool_split_decode_output_with_reasoning_keeps_turn2_in_main_pool() {
+        let cfg = default_cfg();
+        let bpt = usize::try_from(TEXT_BYTES_PER_TOKEN).unwrap_or(4);
+        let policy = CacheAwarePolicy::new();
+        let workers = vec![
+            make_labeled_worker("http://pp4-0:8000", "4"),
+            make_labeled_worker("http://pp8-0:8000", "8"),
+        ];
+        let healthy = [0usize, 1usize];
+
+        let prompt_t1 = "问".repeat(6_000);
+        let answer_content = "答".repeat(60_000);
+        let answer_reasoning = "思".repeat(40_000);
+        let generated_t1 = format!("{answer_content} {answer_reasoning}");
+        policy
+            .trees
+            .string_tree_or_new("glm-5.3")
+            .insert_text(&prompt_t1, "http://pp4-0:8000");
+
+        let prompt_t2 = format!("{prompt_t1} {answer_content} {answer_reasoning} {}", "续".repeat(500));
+        let mut matched_chars_before = 0usize;
+        policy
+            .trees
+            .string_tree_or_new("glm-5.3")
+            .match_and_insert_with_hash(&prompt_t2, None, |r| {
+                matched_chars_before = r.matched_char_count;
+                None
+            });
+        let matched_bytes_before: usize = prompt_t2
+            .chars()
+            .take(matched_chars_before)
+            .map(char::len_utf8)
+            .sum();
+        assert!((prompt_t2.len() - matched_bytes_before) / bpt >= 65536);
+
+        policy.record_completed_output("glm-5.3", "http://pp4-0:8000", &prompt_t1, &generated_t1, None);
+
+        let mut matched_chars_after = 0usize;
+        policy
+            .trees
+            .string_tree_or_new("glm-5.3")
+            .match_and_insert_with_hash(&prompt_t2, None, |r| {
+                matched_chars_after = r.matched_char_count;
+                None
+            });
+        let matched_bytes_after: usize = prompt_t2
+            .chars()
+            .take(matched_chars_after)
+            .map(char::len_utf8)
+            .sum();
+        let est_after = (prompt_t2.len() - matched_bytes_after) / bpt;
+        assert!(est_after < 1000, "expected < 1000 uncached tok, got {est_after}");
+        let (cands, is_heavy, _) =
+            CacheAwarePolicy::long_pool_split_candidates_with_config(&cfg, &workers, &healthy, est_after)
+                .unwrap();
+        assert_eq!(cands, vec![0]);
+        assert!(!is_heavy);
+
+        // Turn 2 with reasoning stripped also matches prompt + content prefix -> PP4
+        let prompt_t2_stripped = format!("{prompt_t1} {answer_content} {}", "续".repeat(500));
+        let mut matched_chars_stripped = 0usize;
+        policy
+            .trees
+            .string_tree_or_new("glm-5.3")
+            .match_and_insert_with_hash(&prompt_t2_stripped, None, |r| {
+                matched_chars_stripped = r.matched_char_count;
+                None
+            });
+        let matched_bytes_stripped: usize = prompt_t2_stripped
+            .chars()
+            .take(matched_chars_stripped)
+            .map(char::len_utf8)
+            .sum();
+        let est_stripped = (prompt_t2_stripped.len() - matched_bytes_stripped) / bpt;
+        assert!(est_stripped < 1000, "stripped Turn 2 should also hit prefix, got {est_stripped}");
+    }
+
+    #[test]
+    fn test_pool_split_label_or_prefix_and_degraded() {
+        let mut cfg = default_cfg();
+        cfg.url_prefix = Some("http://long-".to_string());
+        let workers = vec![
+            make_worker("http://main-0:8000"),
+            make_worker("http://long-0:8000"),
+        ];
+        let healthy = [0usize, 1usize];
+        let (cands, is_heavy, _) =
+            CacheAwarePolicy::long_pool_split_candidates_with_config(&cfg, &workers, &healthy, 80_000)
+                .unwrap();
+        assert_eq!(cands, vec![1]);
+        assert!(is_heavy);
+
+        let only_main = [0usize];
+        assert!(CacheAwarePolicy::long_pool_split_candidates_with_config(
+            &cfg, &workers, &only_main, 80_000
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn test_pool_split_http_text_balance_uncached_credit_works_without_token_ids() {
+        let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+            balance_uncached_credit: true,
+            ..CacheAwareConfig::default()
+        });
+        let w0 = make_labeled_worker("http://pp4-0:8000", "4");
+        let w1 = make_labeled_worker("http://pp4-1:8000", "4");
+        w0.set_status(WorkerStatus::Ready);
+        w1.set_status(WorkerStatus::Ready);
+        let workers = vec![w0, w1];
+        let info = SelectWorkerInfo {
+            tokens: None,
+            ..SelectWorkerInfo::default()
+        };
+        let held = [(0usize, 120_000.0), (1usize, 120_000.0)];
+        let picked = policy.select_expected_wait_on_holders_sized(
+            &workers,
+            &[0, 1],
+            &held,
+            &info,
+            Some(124_000),
+        );
+        assert!(picked.is_some());
+    }
+}

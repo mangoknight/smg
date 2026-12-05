@@ -410,6 +410,14 @@ enum PrefillOutcome {
 }
 
 #[derive(Clone)]
+struct DecodeOutputRecord {
+    model_id: String,
+    prefill_url: String,
+    prompt_text: String,
+    cache_namespace: Option<CacheNamespace>,
+}
+
+#[derive(Clone)]
 struct PDRequestContext<'a> {
     route: &'static str,
     batch_size: Option<usize>,
@@ -424,6 +432,7 @@ struct PDRequestContext<'a> {
     /// ([`TenantCharge::samples_per_prompt`]): the decode's whole
     /// `/generate` answer is counted by it for its request's end.
     samples: u32,
+    output_record: Option<DecodeOutputRecord>,
 }
 
 /// What the decode side of a KV connector attempt states, read off the body
@@ -885,6 +894,7 @@ impl PDRouter {
             headers: headers.cloned(),
             caller: Some(caller),
             samples: body.samples_per_prompt(),
+            output_record: None,
         };
         self.execute_dual_dispatch(headers, tenant_meta, body, routing, context)
             .await
@@ -1159,6 +1169,17 @@ impl PDRouter {
                 );
             }
         };
+        let mut context = context;
+        if Self::record_decode_output_enabled() {
+            if let Some(ref prompt_text) = text {
+                context.output_record = Some(DecodeOutputRecord {
+                    model_id: context.model_id.to_string(),
+                    prefill_url: prefill.url().to_string(),
+                    prompt_text: prompt_text.clone(),
+                    cache_namespace,
+                });
+            }
+        }
         // The session id the pair was issued, where the spec issues one. The
         // decode's answer says it, and the attempt's answer bears it: read
         // here, since the answer goes with the guards into the dispatch.
@@ -2888,6 +2909,11 @@ impl PDRouter {
                 RelaySource::decode_side(context.model_id, context.route, decode),
                 Some(response_headers),
                 decode_guard,
+                if status.is_success() {
+                    context.output_record.clone()
+                } else {
+                    None
+                },
             )
         } else {
             // Non-streaming response
@@ -2898,6 +2924,14 @@ impl PDRouter {
             // that report.
             let end = RequestEnd::of(&decode_guard);
             let stated = |decode_body: &[u8]| {
+                if status.is_success() {
+                    if let Some(ref rec) = context.output_record {
+                        if let Some(gen_text) = Self::extract_generated_text_from_json(decode_body)
+                        {
+                            Self::record_decode_output(&self.policy_registry, rec, &gen_text);
+                        }
+                    }
+                }
                 let callers = self.policy_registry.callers();
                 if status.is_success() && usage::end_takes(&end, callers) {
                     let samples = Some(context.samples);
@@ -3352,6 +3386,7 @@ impl PDRouter {
         source: RelaySource,
         headers: Option<HeaderMap>,
         decode_guard: WorkerLoadGuard,
+        output_record: Option<DecodeOutputRecord>,
     ) -> Response {
         // The same rule as the regular relay: a successful stream with no
         // content type is relayed as SSE. Read from the decode side's own
@@ -3367,7 +3402,14 @@ impl PDRouter {
         let mut response_headers = headers.unwrap_or_default();
         response_headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
 
-        let hook = Self::decode_chunk_hook(prefill_logprobs, return_logprob);
+        let mut hook = Self::decode_chunk_hook(prefill_logprobs, return_logprob);
+        if let Some(rec) = output_record {
+            hook = Box::new(OutputCaptureHook::new(
+                hook,
+                Arc::clone(&self.policy_registry),
+                rec,
+            ));
+        }
         // The relay tells the decode's end through the handle of its guard,
         // asked here ahead of the guard's move. Under a spec that limits
         // tokens the stream is scanned for that end's tokens. The route
@@ -3784,7 +3826,218 @@ fn write_with_prefill_entries(
     Ok(shared_at)
 }
 
+struct OutputCaptureHook {
+    inner: Box<dyn ChunkHook>,
+    policy_registry: Arc<PolicyRegistry>,
+    record: DecodeOutputRecord,
+    content_buf: String,
+    reasoning_buf: String,
+    line_buf: Vec<u8>,
+    recorded: bool,
+}
+
+impl OutputCaptureHook {
+    const MAX_CAPTURE_BYTES: usize = 512 * 1024;
+    const MAX_LINE_BYTES: usize = 1024 * 1024;
+
+    fn new(
+        inner: Box<dyn ChunkHook>,
+        policy_registry: Arc<PolicyRegistry>,
+        record: DecodeOutputRecord,
+    ) -> Self {
+        Self {
+            inner,
+            policy_registry,
+            record,
+            content_buf: String::new(),
+            reasoning_buf: String::new(),
+            line_buf: Vec::new(),
+            recorded: false,
+        }
+    }
+
+    fn append_capped(dst: &mut String, piece: &str) {
+        if piece.is_empty() || dst.len() >= Self::MAX_CAPTURE_BYTES {
+            return;
+        }
+        let rem = Self::MAX_CAPTURE_BYTES - dst.len();
+        if piece.len() <= rem {
+            dst.push_str(piece);
+        } else {
+            let mut end = rem;
+            while end > 0 && !piece.is_char_boundary(end) {
+                end -= 1;
+            }
+            dst.push_str(&piece[..end]);
+        }
+    }
+
+    fn consume_line(&mut self, line: &[u8]) {
+        let Ok(s) = std::str::from_utf8(line) else {
+            return;
+        };
+        let s = s.trim();
+        let Some(data) = s.strip_prefix("data:") else {
+            return;
+        };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            return;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(data) else {
+            return;
+        };
+        if let Some(piece) = val
+            .pointer("/choices/0/delta/content")
+            .and_then(Value::as_str)
+            .or_else(|| val.pointer("/choices/0/text").and_then(Value::as_str))
+        {
+            Self::append_capped(&mut self.content_buf, piece);
+        }
+        if let Some(piece) = val
+            .pointer("/choices/0/delta/reasoning_content")
+            .and_then(Value::as_str)
+        {
+            Self::append_capped(&mut self.reasoning_buf, piece);
+        }
+    }
+
+    fn scan_bytes(&mut self, bytes: &[u8]) {
+        if self.content_buf.len() >= Self::MAX_CAPTURE_BYTES
+            && self.reasoning_buf.len() >= Self::MAX_CAPTURE_BYTES
+        {
+            return;
+        }
+        for &b in bytes {
+            if b == b'\n' {
+                let line = std::mem::take(&mut self.line_buf);
+                self.consume_line(&line);
+            } else if self.line_buf.len() < Self::MAX_LINE_BYTES {
+                self.line_buf.push(b);
+            }
+        }
+    }
+
+    fn flush_record(&mut self) {
+        if self.recorded {
+            return;
+        }
+        self.recorded = true;
+        if !self.line_buf.is_empty() {
+            let line = std::mem::take(&mut self.line_buf);
+            self.consume_line(&line);
+        }
+        let generated = PDRouter::join_content_and_reasoning(
+            &self.content_buf,
+            &self.reasoning_buf,
+        );
+        if let Some(generated) = generated {
+            PDRouter::record_decode_output(&self.policy_registry, &self.record, &generated);
+        }
+    }
+}
+
+impl ChunkHook for OutputCaptureHook {
+    fn step(&mut self, chunk: Bytes) -> ChunkStep {
+        let out = self.inner.step(chunk);
+        self.scan_bytes(&out.bytes);
+        if out.last {
+            self.flush_record();
+        }
+        out
+    }
+
+    fn finish(&mut self) -> Bytes {
+        let tail = self.inner.finish();
+        if !tail.is_empty() {
+            self.scan_bytes(&tail);
+        }
+        self.flush_record();
+        tail
+    }
+}
+
 impl PDRouter {
+    fn record_decode_output_enabled() -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            if let Ok(v) = std::env::var("SMG_RECORD_DECODE_OUTPUT") {
+                return v != "0" && !v.eq_ignore_ascii_case("false");
+            }
+            let has_label = std::env::var("SMG_LONG_POOL_LABEL")
+                .map(|s| !s.is_empty())
+                .unwrap_or(false);
+            let has_prefix = std::env::var("SMG_LONG_POOL_PREFIX")
+                .map(|s| !s.is_empty())
+                .unwrap_or(false);
+            has_label || has_prefix
+        })
+    }
+
+    /// Match `ChatCompletionRequest::joined_text` order (`content`, then `' '` + `reasoning`).
+    /// Because `content` comes first, inserting `prompt + " " + content + " " + reasoning`
+    /// into the prefix tree matches both clients that keep reasoning history and clients
+    /// that strip reasoning on Turn 2.
+    fn join_content_and_reasoning(content: &str, reasoning: &str) -> Option<String> {
+        fn cap_utf8(s: &str, max_bytes: usize) -> &str {
+            if s.len() <= max_bytes {
+                s
+            } else {
+                let mut end = max_bytes;
+                while end > 0 && !s.is_char_boundary(end) {
+                    end -= 1;
+                }
+                &s[..end]
+            }
+        }
+        let c = cap_utf8(content, OutputCaptureHook::MAX_CAPTURE_BYTES);
+        let r = cap_utf8(reasoning, OutputCaptureHook::MAX_CAPTURE_BYTES);
+        match (c.is_empty(), r.is_empty()) {
+            (true, true) => None,
+            (false, true) => Some(c.to_string()),
+            (true, false) => Some(r.to_string()),
+            (false, false) => {
+                let mut out = String::with_capacity(c.len() + r.len() + 1);
+                out.push_str(c);
+                out.push(' ');
+                out.push_str(r);
+                Some(out)
+            }
+        }
+    }
+
+    fn extract_generated_text_from_json(body: &[u8]) -> Option<String> {
+        let val: Value = serde_json::from_slice(body).ok()?;
+        let content = val
+            .pointer("/choices/0/message/content")
+            .and_then(Value::as_str)
+            .or_else(|| val.pointer("/choices/0/text").and_then(Value::as_str))
+            .or_else(|| val.get("text").and_then(Value::as_str))
+            .unwrap_or("");
+        let reasoning = val
+            .pointer("/choices/0/message/reasoning_content")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        Self::join_content_and_reasoning(content, reasoning)
+    }
+
+    fn record_decode_output(
+        policy_registry: &PolicyRegistry,
+        rec: &DecodeOutputRecord,
+        generated_text: &str,
+    ) {
+        if generated_text.is_empty() {
+            return;
+        }
+        policy_registry.get_prefill_policy().record_completed_output(
+            &rec.model_id,
+            &rec.prefill_url,
+            &rec.prompt_text,
+            generated_text,
+            rec.cache_namespace.as_ref(),
+        );
+    }
+
     /// The decode side's reading of its stream. With the prefill's
     /// log-probabilities to merge, each decode chunk is split into its frames
     /// (a frame cut across chunks waits for its delimiter) and every data
@@ -9438,6 +9691,7 @@ mod tests {
             headers: None,
             caller: None,
             samples: 1,
+            output_record: None,
         };
         let request = DropProbeRequest {
             text: "hello".to_string(),
@@ -9534,6 +9788,7 @@ mod tests {
                     headers: None,
                     caller: None,
                     samples: 1,
+                    output_record: None,
                 };
                 let mut outcome = PrefillOutcome::FromStatus;
                 let ledger = AttemptLedger::default();
@@ -9637,6 +9892,7 @@ mod tests {
                             headers: None,
                             caller: None,
                             samples: 1,
+                            output_record: None,
                         },
                         prefill,
                         guards,
@@ -9722,6 +9978,7 @@ mod tests {
                     headers: None,
                     caller: None,
                     samples: 1,
+                    output_record: None,
                 };
                 {
                     let mut outcome = PrefillOutcome::FromStatus;
@@ -9866,6 +10123,7 @@ mod tests {
             ),
             None,
             WorkerLoadGuard::with_key(Arc::clone(&decode), None),
+            None,
         );
 
         // The head is out and the relay has not run: the success is recorded.
@@ -10134,6 +10392,7 @@ mod tests {
                 RelaySource::decode_side(UNKNOWN_MODEL_ID, "/generate", Arc::clone(&decode_ref)),
                 None,
                 decode_guard,
+                None,
             );
 
             // The Prefill guard is independent of the response body.
@@ -10959,6 +11218,7 @@ mod tests {
             headers: None,
             caller: Some(caller),
             samples: 1,
+            output_record: None,
         };
         let (request, walks) = WalkedRequest::of("one two three");
         let routing = RoutingDerivatives::default();
