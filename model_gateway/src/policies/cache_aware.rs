@@ -3480,8 +3480,12 @@ impl CacheAwarePolicy {
     /// worker and is not spilled by the overflow cap, since the layer that
     /// sent the hint has already bounded it; a pinned main request never
     /// borrows long workers. A long request that finds no healthy long worker
-    /// falls back to the main pool. Without a hint the uncached estimate
-    /// decides, as before.
+    /// falls back to the main pool. With `SMG_LANE_DEMOTE_BELOW_TOKENS` set,
+    /// a long hint whose uncached estimate here is below that many tokens is
+    /// demoted to the main pool: the prefix is already cached, so the request
+    /// needs no long-pool prefill, and the hint most likely came from an
+    /// estimate that could not see the cache. Without a hint the uncached
+    /// estimate decides, as before.
     pub(crate) fn long_pool_split_select(
         cfg: &LongPoolSplitConfig,
         workers: &[Arc<dyn Worker>],
@@ -3535,6 +3539,13 @@ impl CacheAwarePolicy {
             return None;
         }
         match lane {
+            Some(pool_split::LaneHint::Long)
+                if !cfg.mode_prompt && metric_tokens < cfg.lane_demote_below =>
+            {
+                Metrics::record_worker_cache_aware_policy_branch("pool_split_lane_demoted_main");
+                note(Pool::Main, Why::Demoted);
+                return Some((main_w, false, shared_l3));
+            }
             Some(pool_split::LaneHint::Long) => {
                 Metrics::record_worker_cache_aware_policy_branch("pool_split_lane_pinned_long");
                 note(Pool::Long, Why::Pinned);
@@ -3942,6 +3953,10 @@ pub(crate) struct LongPoolSplitConfig {
     /// UTF-8 bytes per token for the split's estimate on untokenized text
     /// (`SMG_TEXT_BYTES_PER_TOKEN`, default [`TEXT_BYTES_PER_TOKEN`]).
     pub(crate) bytes_per_token: usize,
+    /// Demote a long lane hint to the main pool when the uncached estimate is
+    /// below this many tokens (`SMG_LANE_DEMOTE_BELOW_TOKENS`, default 0:
+    /// never). Uncached mode only.
+    pub(crate) lane_demote_below: usize,
 }
 
 /// One request as the pool split judges it.
@@ -4006,6 +4021,10 @@ impl LongPoolSplitConfig {
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&v| v > 0)
             .unwrap_or_else(|| usize::try_from(TEXT_BYTES_PER_TOKEN).unwrap_or(4).max(1));
+        let lane_demote_below = std::env::var("SMG_LANE_DEMOTE_BELOW_TOKENS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0);
         Some(Self {
             label_matcher,
             url_prefix,
@@ -4016,6 +4035,7 @@ impl LongPoolSplitConfig {
             main_borrow_min,
             lane_header,
             bytes_per_token,
+            lane_demote_below,
         })
     }
 }
@@ -4051,6 +4071,7 @@ mod pool_split_v3_tests {
             main_borrow_min: 2,
             lane_header: true,
             bytes_per_token: 4,
+            lane_demote_below: 0,
         }
     }
 
@@ -4343,6 +4364,48 @@ mod pool_split_v3_tests {
         .unwrap();
         assert_eq!(heavy.pool, pool_split::SplitPool::Long);
         assert_eq!(heavy.reason, pool_split::SplitReason::Heavy);
+    }
+
+    #[test]
+    fn test_lane_long_demoted_when_mostly_cached() {
+        let mut cfg = default_cfg();
+        cfg.lane_demote_below = 16_384;
+        let workers = pp4_pp8_fleet();
+        let long = Some(pool_split::LaneHint::Long);
+        let (cands, heavy, _) = split(&cfg, &workers, &[0, 1, 2, 3], 1_000, long).unwrap();
+        assert_eq!(cands, vec![0, 1]);
+        assert!(!heavy);
+        // At or above the bound the hint holds.
+        let (cands, heavy, _) = split(&cfg, &workers, &[0, 1, 2, 3], 16_384, long).unwrap();
+        assert_eq!(cands, vec![2, 3]);
+        assert!(heavy);
+        // A main hint is never affected, and prompt mode never demotes.
+        let main = Some(pool_split::LaneHint::Main);
+        let (cands, _, _) = split(&cfg, &workers, &[0, 1, 2, 3], 1_000, main).unwrap();
+        assert_eq!(cands, vec![0, 1]);
+        cfg.mode_prompt = true;
+        let (cands, _, _) = split(&cfg, &workers, &[0, 1, 2, 3], 1_000, long).unwrap();
+        assert_eq!(cands, vec![2, 3]);
+        // Off by default.
+        let (cands, _, _) = split(&default_cfg(), &workers, &[0, 1, 2, 3], 0, long).unwrap();
+        assert_eq!(cands, vec![2, 3]);
+    }
+
+    #[tokio::test]
+    async fn test_demotion_is_stated() {
+        let mut cfg = default_cfg();
+        cfg.lane_demote_below = 16_384;
+        let workers = pp4_pp8_fleet();
+        let d = pool_split::scope(async {
+            let long = Some(pool_split::LaneHint::Long);
+            split(&cfg, &workers, &[0, 1, 2, 3], 42, long);
+            pool_split::current()
+        })
+        .await
+        .unwrap();
+        assert_eq!(d.pool, pool_split::SplitPool::Main);
+        assert_eq!(d.reason, pool_split::SplitReason::Demoted);
+        assert_eq!(d.estimated_tokens, 42);
     }
 
     #[test]

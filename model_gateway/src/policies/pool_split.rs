@@ -81,6 +81,9 @@ pub enum SplitReason {
     Pinned,
     /// The lane hint named the long pool, which had no healthy worker.
     Fallback,
+    /// The lane hint named the long pool, but the request was mostly cached
+    /// and went to the main pool (`SMG_LANE_DEMOTE_BELOW_TOKENS`).
+    Demoted,
     /// The uncached estimate reached the threshold.
     Heavy,
     /// Heavy, but every long worker was at its overflow cap.
@@ -98,6 +101,7 @@ impl SplitReason {
         match self {
             Self::Pinned => "pinned",
             Self::Fallback => "fallback",
+            Self::Demoted => "demoted",
             Self::Heavy => "heavy",
             Self::Spillover => "spillover",
             Self::Normal => "normal",
