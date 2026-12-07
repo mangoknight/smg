@@ -831,9 +831,10 @@ struct RoutingArgs {
     /// priority scheduler's flags, the tenant header's and the overload
     /// thresholds. A spec that a start would take is one line on stdout and
     /// exit 0. One that a start would refuse is the start's own error line
-    /// on stderr and exit 1. Nothing is started: no listener, no worker and
-    /// no dial of a controller. Needs --policy-spec, and is refused beside
-    /// --print-policy-spec
+    /// on stderr and exit 1. A warning that a start logs while it checks
+    /// the spec is a WARNING row on stderr, and changes no exit. Nothing is
+    /// started: no listener, no worker and no dial of a controller. Needs
+    /// --policy-spec, and is refused beside --print-policy-spec
     #[arg(
         long,
         default_value_t = false,
@@ -2256,6 +2257,9 @@ fn refused_print(refusal: &str) -> ExitCode {
 /// reads the spec's file, and the spec is checked as a start checks it
 /// ([`server::policy_spec_checked`]). A spec that passes is one line on
 /// stdout. A refusal is the error return, so its line is a start's own.
+/// A warning that a start logs in that check is a `WARNING:` row on
+/// stderr: a subscriber stands from that call to the answer, and the
+/// configuration's build runs ahead of it.
 #[expect(
     clippy::print_stdout,
     reason = "the answers of the version flags and of the two policy spec switches"
@@ -2283,8 +2287,21 @@ pub(super) fn main_from_args(
     }
     cli_args.resolve_secret_sources(&process_env)?;
     if cli_args.routing.check_policy_spec {
-        let (prefill, encode) = (command_line.prefill_urls, command_line.encode_urls);
-        server::policy_spec_checked(&cli_args.configure(prefill, encode)?, extensions)?;
+        use tracing_subscriber::fmt::format::debug_fn;
+        let config = cli_args.configure(command_line.prefill_urls, command_line.encode_urls)?;
+        // No logger is up here, so a subscriber of the check's own run takes
+        // the warnings that a start logs while it checks the spec. Each is
+        // a row on stderr in the shape of the command line's own warnings:
+        // the word, then the start's message, with no clock and no source.
+        let rows = tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_max_level(tracing::Level::WARN)
+            .without_time()
+            .with_level(false)
+            .with_target(false)
+            .fmt_fields(debug_fn(|row, _, said| write!(row, "WARNING: {said:?}")));
+        let _rows_until_the_answer = tracing::subscriber::set_default(rows.finish());
+        server::policy_spec_checked(&config, extensions)?;
         let file = cli_args.routing.policy_spec.as_deref().unwrap_or_default();
         println!("Grand Central: the policy spec {file} passes this gateway's checks");
         return Ok(ExitCode::SUCCESS);
