@@ -37,6 +37,7 @@ mod own_bands;
 mod own_counts;
 mod own_ticket;
 mod pauses;
+mod room;
 mod waits;
 
 /// The number a case's controller queues its request under: one of the
