@@ -896,8 +896,16 @@ impl PDRouter {
             samples: body.samples_per_prompt(),
             output_record: None,
         };
-        self.execute_dual_dispatch(headers, tenant_meta, body, routing, context)
-            .await
+        // The Prefill pool split (when configured) records its decision for
+        // this request in a request-scoped slot; the response states it.
+        crate::policies::pool_split::scope(async move {
+            let mut response = self
+                .execute_dual_dispatch(headers, tenant_meta, body, routing, context)
+                .await;
+            crate::policies::pool_split::apply_headers(response.headers_mut());
+            response
+        })
+        .await
     }
 
     /// The dual dispatch of one request, retried as the model's retry config

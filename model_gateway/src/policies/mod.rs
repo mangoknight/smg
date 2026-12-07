@@ -45,6 +45,7 @@ mod least_load;
 mod lent_trees;
 mod manual;
 mod passthrough;
+pub(crate) mod pool_split;
 mod power_of_two;
 mod prefix_hash;
 mod random;

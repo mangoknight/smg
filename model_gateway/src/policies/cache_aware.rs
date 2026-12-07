@@ -126,7 +126,7 @@ use super::{
     cost::{
         self, CandidateInputs, OptimisticAccounting, Pick, RequestInputs, WorkerSelectionPolicy,
     },
-    normalize_model_key,
+    normalize_model_key, pool_split,
     utils::PeriodicTask,
     CacheAwareConfig, CacheNamespace, LeastLoadPolicy, LoadBalancingPolicy, NamedList,
     SelectWorkerInfo, WorkerRole,
@@ -3451,12 +3451,55 @@ impl CacheAwarePolicy {
             .as_ref()
     }
 
+    #[cfg(test)]
     pub(crate) fn long_pool_split_candidates_with_config(
         cfg: &LongPoolSplitConfig,
         workers: &[Arc<dyn Worker>],
         healthy_indices: &[usize],
         metric_tokens: usize,
     ) -> Option<(Vec<usize>, bool, bool)> {
+        Self::long_pool_split_select(
+            cfg,
+            workers,
+            healthy_indices,
+            SplitRequest {
+                metric_tokens,
+                lane: None,
+                unit: pool_split::EstimateUnit::Tokens,
+                record: false,
+            },
+        )
+    }
+
+    /// The candidate sub-pool of one Prefill request under the heterogeneous
+    /// pool split: `(candidates, heavy, shared_l3)`, or `None` when one side
+    /// of the split has no healthy worker and the whole healthy set is used.
+    ///
+    /// A lane hint (`x-lane`, honoured when `SMG_LANE_HEADER` is on) names
+    /// the pool outright: a pinned long request takes every healthy long
+    /// worker and is not spilled by the overflow cap, since the layer that
+    /// sent the hint has already bounded it; a pinned main request never
+    /// borrows long workers. A long request that finds no healthy long worker
+    /// falls back to the main pool. Without a hint the uncached estimate
+    /// decides, as before.
+    pub(crate) fn long_pool_split_select(
+        cfg: &LongPoolSplitConfig,
+        workers: &[Arc<dyn Worker>],
+        healthy_indices: &[usize],
+        request: SplitRequest,
+    ) -> Option<(Vec<usize>, bool, bool)> {
+        use pool_split::{SplitPool as Pool, SplitReason as Why};
+        let note = |pool, reason| {
+            if request.record {
+                pool_split::record(pool_split::SplitDecision {
+                    pool,
+                    reason,
+                    estimated_tokens: request.metric_tokens,
+                    unit: request.unit,
+                });
+            }
+        };
+        let metric_tokens = request.metric_tokens;
         let mut long_w = Vec::new();
         let mut main_w = Vec::new();
         for &idx in healthy_indices {
@@ -3479,11 +3522,31 @@ impl CacheAwarePolicy {
                 main_w.push(idx);
             }
         }
-        if long_w.is_empty() || main_w.is_empty() {
-            Metrics::record_worker_cache_aware_policy_branch("pool_split_degraded");
+        let shared_l3 = !cfg.mode_prompt;
+        let lane = request.lane.filter(|_| cfg.lane_header);
+        if lane == Some(pool_split::LaneHint::Long) && long_w.is_empty() && !main_w.is_empty() {
+            Metrics::record_worker_cache_aware_policy_branch("pool_split_lane_fallback_main");
+            note(Pool::Main, Why::Fallback);
             return None;
         }
-        let shared_l3 = !cfg.mode_prompt;
+        if long_w.is_empty() || main_w.is_empty() {
+            Metrics::record_worker_cache_aware_policy_branch("pool_split_degraded");
+            note(Pool::Degraded, Why::Degraded);
+            return None;
+        }
+        match lane {
+            Some(pool_split::LaneHint::Long) => {
+                Metrics::record_worker_cache_aware_policy_branch("pool_split_lane_pinned_long");
+                note(Pool::Long, Why::Pinned);
+                return Some((long_w, true, shared_l3));
+            }
+            Some(pool_split::LaneHint::Main) => {
+                Metrics::record_worker_cache_aware_policy_branch("pool_split_lane_pinned_main");
+                note(Pool::Main, Why::Pinned);
+                return Some((main_w, metric_tokens >= cfg.thr_tok, shared_l3));
+            }
+            None => {}
+        }
         if metric_tokens >= cfg.thr_tok {
             let avail_long: Vec<usize> = long_w
                 .iter()
@@ -3492,14 +3555,17 @@ impl CacheAwarePolicy {
                 .collect();
             if !avail_long.is_empty() {
                 Metrics::record_worker_cache_aware_policy_branch("pool_split_long_heavy");
+                note(Pool::Long, Why::Heavy);
                 return Some((avail_long, true, shared_l3));
             }
             Metrics::record_worker_cache_aware_policy_branch("pool_split_main_spillover");
+            note(Pool::Main, Why::Spillover);
             return Some((main_w, true, shared_l3));
         }
 
         if cfg.mode_prompt {
             Metrics::record_worker_cache_aware_policy_branch("pool_split_main_normal");
+            note(Pool::Main, Why::Normal);
             return Some((main_w, false, false));
         }
         let main_min_load = main_w.iter().map(|&i| workers[i].load()).min().unwrap_or(0);
@@ -3511,12 +3577,14 @@ impl CacheAwarePolicy {
                 .collect();
             if !idle_long.is_empty() {
                 Metrics::record_worker_cache_aware_policy_branch("pool_split_long_borrowed");
+                note(Pool::Main, Why::Borrowed);
                 let mut combined = main_w;
                 combined.extend(idle_long);
                 return Some((combined, false, shared_l3));
             }
         }
         Metrics::record_worker_cache_aware_policy_branch("pool_split_main_normal");
+        note(Pool::Main, Why::Normal);
         Some((main_w, false, shared_l3))
     }
 
@@ -3691,11 +3759,16 @@ impl CacheAwarePolicy {
                 } else {
                     input.saturating_sub(matched)
                 };
-                Self::long_pool_split_candidates_with_config(
+                Self::long_pool_split_select(
                     cfg,
                     workers,
                     healthy_indices,
-                    metric_tokens,
+                    SplitRequest {
+                        metric_tokens,
+                        lane: pool_split::lane_hint(info.headers),
+                        unit: pool_split::EstimateUnit::Tokens,
+                        record: info.role != WorkerRole::Decode,
+                    },
                 )
             });
             selected_idx = self.select_with_pool_split(
@@ -3795,11 +3868,16 @@ impl CacheAwarePolicy {
                 } else {
                     input.saturating_sub(matched)
                 };
-                Self::long_pool_split_candidates_with_config(
+                Self::long_pool_split_select(
                     cfg,
                     workers,
                     healthy_indices,
-                    metric_bytes / bpt,
+                    SplitRequest {
+                        metric_tokens: metric_bytes / cfg.bytes_per_token,
+                        lane: pool_split::lane_hint(info.headers),
+                        unit: pool_split::EstimateUnit::Bytes,
+                        record: info.role != WorkerRole::Decode,
+                    },
                 )
             });
             selected_idx = self.select_with_pool_split(
@@ -3859,6 +3937,25 @@ pub(crate) struct LongPoolSplitConfig {
     pub(crate) long_normal_cap: usize,
     pub(crate) long_overflow_cap: usize,
     pub(crate) main_borrow_min: usize,
+    /// Honour the `x-lane` request header (`SMG_LANE_HEADER=on`).
+    pub(crate) lane_header: bool,
+    /// UTF-8 bytes per token for the split's estimate on untokenized text
+    /// (`SMG_TEXT_BYTES_PER_TOKEN`, default [`TEXT_BYTES_PER_TOKEN`]).
+    pub(crate) bytes_per_token: usize,
+}
+
+/// One request as the pool split judges it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SplitRequest {
+    /// Uncached (or, in prompt mode, whole-prompt) size, in tokens.
+    pub(crate) metric_tokens: usize,
+    /// The request's lane hint, if it carries one.
+    pub(crate) lane: Option<pool_split::LaneHint>,
+    /// The unit the size was measured in before conversion to tokens.
+    pub(crate) unit: pool_split::EstimateUnit,
+    /// Whether this selection records the request's split decision (Prefill
+    /// selections do; a Decode selection never overwrites it).
+    pub(crate) record: bool,
 }
 
 impl LongPoolSplitConfig {
@@ -3898,6 +3995,17 @@ impl LongPoolSplitConfig {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(2);
+        let lane_header = std::env::var("SMG_LANE_HEADER").is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "on" | "true" | "yes"
+            )
+        });
+        let bytes_per_token = std::env::var("SMG_TEXT_BYTES_PER_TOKEN")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or_else(|| usize::try_from(TEXT_BYTES_PER_TOKEN).unwrap_or(4).max(1));
         Some(Self {
             label_matcher,
             url_prefix,
@@ -3906,6 +4014,8 @@ impl LongPoolSplitConfig {
             long_normal_cap,
             long_overflow_cap,
             main_borrow_min,
+            lane_header,
+            bytes_per_token,
         })
     }
 }
@@ -3939,6 +4049,8 @@ mod pool_split_v3_tests {
             long_normal_cap: 1,
             long_overflow_cap: 2,
             main_borrow_min: 2,
+            lane_header: true,
+            bytes_per_token: 4,
         }
     }
 
@@ -4054,6 +4166,183 @@ mod pool_split_v3_tests {
             .sum();
         let est_stripped = (prompt_t2_stripped.len() - matched_bytes_stripped) / bpt;
         assert!(est_stripped < 1000, "stripped Turn 2 should also hit prefix, got {est_stripped}");
+    }
+
+    fn split(
+        cfg: &LongPoolSplitConfig,
+        workers: &[Arc<dyn Worker>],
+        healthy: &[usize],
+        metric_tokens: usize,
+        lane: Option<pool_split::LaneHint>,
+    ) -> Option<(Vec<usize>, bool, bool)> {
+        CacheAwarePolicy::long_pool_split_select(
+            cfg,
+            workers,
+            healthy,
+            SplitRequest {
+                metric_tokens,
+                lane,
+                unit: pool_split::EstimateUnit::Bytes,
+                record: true,
+            },
+        )
+    }
+
+    fn pp4_pp8_fleet() -> Vec<Arc<dyn Worker>> {
+        vec![
+            make_labeled_worker("http://pp4-0:8000", "4"),
+            make_labeled_worker("http://pp4-1:8000", "4"),
+            make_labeled_worker("http://pp8-0:8000", "8"),
+            make_labeled_worker("http://pp8-1:8000", "8"),
+        ]
+    }
+
+    #[test]
+    fn test_lane_long_pins_short_request_to_long_pool() {
+        let cfg = default_cfg();
+        let workers = pp4_pp8_fleet();
+        let (cands, heavy, _) = split(
+            &cfg,
+            &workers,
+            &[0, 1, 2, 3],
+            100,
+            Some(pool_split::LaneHint::Long),
+        )
+        .unwrap();
+        assert_eq!(cands, vec![2, 3]);
+        assert!(heavy);
+    }
+
+    #[test]
+    fn test_lane_long_ignores_overflow_cap() {
+        let cfg = default_cfg();
+        let workers = pp4_pp8_fleet();
+        for w in &workers[2..] {
+            for _ in 0..cfg.long_overflow_cap {
+                w.increment_load();
+            }
+        }
+        // Unpinned heavy requests spill once every long worker is capped...
+        let (cands, _, _) = split(&cfg, &workers, &[0, 1, 2, 3], 200_000, None).unwrap();
+        assert_eq!(cands, vec![0, 1]);
+        // ...a pinned one stays in the long pool: its admission is upstream.
+        let (cands, _, _) = split(
+            &cfg,
+            &workers,
+            &[0, 1, 2, 3],
+            200_000,
+            Some(pool_split::LaneHint::Long),
+        )
+        .unwrap();
+        assert_eq!(cands, vec![2, 3]);
+    }
+
+    #[test]
+    fn test_lane_main_pins_heavy_request_and_never_borrows() {
+        let cfg = default_cfg();
+        let workers = pp4_pp8_fleet();
+        // A heavy request pinned to the main pool stays there.
+        let (cands, _, _) = split(
+            &cfg,
+            &workers,
+            &[0, 1, 2, 3],
+            200_000,
+            Some(pool_split::LaneHint::Main),
+        )
+        .unwrap();
+        assert_eq!(cands, vec![0, 1]);
+        // A busy main pool borrows idle long workers only without a hint.
+        for w in &workers[..2] {
+            for _ in 0..cfg.main_borrow_min {
+                w.increment_load();
+            }
+        }
+        let (cands, _, _) = split(&cfg, &workers, &[0, 1, 2, 3], 100, None).unwrap();
+        assert_eq!(cands, vec![0, 1, 2, 3]);
+        let (cands, _, _) = split(
+            &cfg,
+            &workers,
+            &[0, 1, 2, 3],
+            100,
+            Some(pool_split::LaneHint::Main),
+        )
+        .unwrap();
+        assert_eq!(cands, vec![0, 1]);
+    }
+
+    #[test]
+    fn test_lane_long_falls_back_without_healthy_long_worker() {
+        let cfg = default_cfg();
+        let workers = pp4_pp8_fleet();
+        assert!(split(
+            &cfg,
+            &workers,
+            &[0, 1],
+            100,
+            Some(pool_split::LaneHint::Long)
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn test_lane_header_switch_off_ignores_hint() {
+        let mut cfg = default_cfg();
+        cfg.lane_header = false;
+        let workers = pp4_pp8_fleet();
+        let (cands, _, _) = split(
+            &cfg,
+            &workers,
+            &[0, 1, 2, 3],
+            100,
+            Some(pool_split::LaneHint::Long),
+        )
+        .unwrap();
+        assert_eq!(cands, vec![0, 1]);
+    }
+
+    #[tokio::test]
+    async fn test_split_decision_is_recorded_in_request_scope() {
+        let cfg = default_cfg();
+        let workers = pp4_pp8_fleet();
+        let pinned = pool_split::scope(async {
+            split(
+                &cfg,
+                &workers,
+                &[0, 1, 2, 3],
+                1_234,
+                Some(pool_split::LaneHint::Long),
+            );
+            pool_split::current()
+        })
+        .await
+        .unwrap();
+        assert_eq!(pinned.pool, pool_split::SplitPool::Long);
+        assert_eq!(pinned.reason, pool_split::SplitReason::Pinned);
+        assert_eq!(pinned.estimated_tokens, 1_234);
+
+        let fallback = pool_split::scope(async {
+            split(
+                &cfg,
+                &workers,
+                &[0, 1],
+                1_234,
+                Some(pool_split::LaneHint::Long),
+            );
+            pool_split::current()
+        })
+        .await
+        .unwrap();
+        assert_eq!(fallback.pool, pool_split::SplitPool::Main);
+        assert_eq!(fallback.reason, pool_split::SplitReason::Fallback);
+
+        let heavy = pool_split::scope(async {
+            split(&cfg, &workers, &[0, 1, 2, 3], 70_000, None);
+            pool_split::current()
+        })
+        .await
+        .unwrap();
+        assert_eq!(heavy.pool, pool_split::SplitPool::Long);
+        assert_eq!(heavy.reason, pool_split::SplitReason::Heavy);
     }
 
     #[test]
