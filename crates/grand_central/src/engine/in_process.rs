@@ -1060,7 +1060,7 @@ impl InProcess {
     /// the one that panicked do not hear the word, and what the word is of
     /// goes on: a request, a registration, a removal or an apply.
     #[inline]
-    fn word_caught<R>(&self, tell: impl FnOnce() -> R) -> Option<R> {
+    pub(crate) fn word_caught<R>(&self, tell: impl FnOnce() -> R) -> Option<R> {
         match catch_unwind(AssertUnwindSafe(tell)) {
             Ok(answered) => Some(answered),
             Err(payload) => {
